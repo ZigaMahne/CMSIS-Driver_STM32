@@ -30,7 +30,7 @@
 # Revision History
 
 - Version 3.2
-  - Corrected transfer counting on address NACK
+  - Corrected transfer counting on address NACK and Master transfer abort handling
 - Version 3.1
   - Corrected Control function behavior for devices without filter features
 - Version 3.0
@@ -74,6 +74,8 @@ __Functional__ deviations:
     - maximum number of data bytes supported by HAL with a single transmit request is 65535.
   - MasterReceive and SlaveReceive:
     - maximum number of data bytes supported by HAL with a single receive request is 65535.
+  - GetDataCount:
+    - during a Master transmission or after its abort, the count may include bytes not yet acknowledged by the Slave.
 
 # CubeMX Configuration
 
@@ -465,6 +467,7 @@ typedef struct {
            uint32_t             xfer_size;              // Requested transfer size (in bytes)
   const uint8_t * volatile      irq_start;              // Initial buffer for the active Master IRQ transfer
   volatile int32_t              irq_count;              // Final count, -1 while using the normal HAL counter
+           uint16_t             master_address;         // Target address in the format passed to the HAL
 #ifdef I2C_VARIANT_TIMINGR
   volatile uint8_t              address_nack;           // NACK while the first byte was still in the transmit register
   HAL_StatusTypeDef           (*tx_isr)(I2C_HandleTypeDef *, uint32_t, uint32_t);  // Original HAL handler
@@ -1032,6 +1035,7 @@ static int32_t I2Cn_MasterTransmit (const RO_Info_t * const ptr_ro_info, uint32_
   ptr_ro_info->ptr_rw_info->i2c_arbitration_lost = 0U;
 
   ptr_ro_info->ptr_rw_info->xfer_size            = num;
+  ptr_ro_info->ptr_rw_info->master_address       = saddr;
   ptr_ro_info->ptr_rw_info->irq_count            = -1;
   ptr_ro_info->ptr_rw_info->irq_start            = (ptr_ro_info->ptr_hi2c->hdmatx == NULL) ? data : NULL;
 
@@ -1144,6 +1148,7 @@ static int32_t I2Cn_MasterReceive (const RO_Info_t * const ptr_ro_info, uint32_t
   ptr_ro_info->ptr_rw_info->i2c_arbitration_lost = 0U;
 
   ptr_ro_info->ptr_rw_info->xfer_size            = num;
+  ptr_ro_info->ptr_rw_info->master_address       = saddr;
   ptr_ro_info->ptr_rw_info->irq_count            = -1;
   ptr_ro_info->ptr_rw_info->irq_start            = (ptr_ro_info->ptr_hi2c->hdmarx == NULL) ? data : NULL;
 
@@ -1368,19 +1373,19 @@ static int32_t I2Cn_Control (const RO_Info_t * const ptr_ro_info, uint32_t contr
       case HAL_I2C_MODE_MASTER:         // I2C communication is in Master Mode
         ptr_ro_info->ptr_rw_info->xfer_abort = 0U;
 
-        if (HAL_I2C_Master_Abort_IT(ptr_ro_info->ptr_hi2c, (uint16_t)ptr_ro_info->ptr_hi2c->Init.OwnAddress1) != HAL_OK) {
+        if (HAL_I2C_Master_Abort_IT(ptr_ro_info->ptr_hi2c, ptr_ro_info->ptr_rw_info->master_address) != HAL_OK) {
           return ARM_DRIVER_ERROR;
         }
 
         // Wait until abort operation completes
         for (i = 0U; i < I2C_XFER_ABORT_TIMEOUT; i++) {
-          if (ptr_ro_info->ptr_rw_info->xfer_abort == 0U) {
-            // If abort finished, exit the loop => success
+          if (ptr_ro_info->ptr_rw_info->xfer_abort != 0U) {
+            // The callback saves any partial count before setting this flag.
             break;
           }
           HAL_Delay(1U);
         }
-        if (i == I2C_XFER_ABORT_TIMEOUT) {
+        if (ptr_ro_info->ptr_rw_info->xfer_abort == 0U) {
           // If abort did not finish before timeout => failed
           return ARM_DRIVER_ERROR;
         }
@@ -1892,7 +1897,8 @@ static bool I2C_AddressNack (const RW_Info_t *rw, uint32_t progress) {
 }
 
 // The HAL can clear XferCount before calling the driver. Its buffer pointer
-// still accounts for every byte copied. DMA transfers use their existing counters.
+// still accounts for every byte copied, including a final receive byte
+// handled during abort. DMA transfers use their existing counters.
 static uint32_t I2C_EndMasterIRQ (RW_Info_t *rw, const I2C_HandleTypeDef *hi2c, uint32_t error) {
   uintptr_t progress = (uintptr_t)hi2c->pBuffPtr - (uintptr_t)rw->irq_start;
   uint32_t  event    = 0U;
@@ -1982,6 +1988,9 @@ void HAL_I2C_AbortCpltCallback (I2C_HandleTypeDef *hi2c) {
     return;
   }
 
+  if (ptr_ro_info->ptr_rw_info->irq_start != NULL) {
+    (void)I2C_EndMasterIRQ(ptr_ro_info->ptr_rw_info, hi2c, HAL_I2C_ERROR_NONE);
+  }
   ptr_ro_info->ptr_rw_info->xfer_abort = 1U;
 }
 

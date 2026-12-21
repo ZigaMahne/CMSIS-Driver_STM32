@@ -21,6 +21,7 @@
        - Fixed TX buffer overflow and failed transmission recovery
       I2C driver:
        - Corrected transfer counting on address NACK
+       - Corrected Master transfer abort handling
       MCI driver:
        - Corrected bus clock divider limits and rounding
        - Corrected block-size validation to reject non-power-of-two sizes in block transfer mode
