@@ -17,7 +17,7 @@
  *
  * -----------------------------------------------------------------------------
  *
- * $Date:       21. December 2026
+ * $Date:       23. December 2026
  * $Revision:   V3.2
  *
  * Project:     I2C Driver for STMicroelectronics STM32 devices
@@ -275,6 +275,11 @@ static const ARM_I2C_CAPABILITIES driver_capabilities = {
 #define I2C_VARIANT_TIMINGR             1
 #endif
 
+// GPDMA exposes the current source and destination addresses.
+#if defined(I2C_VARIANT_TIMINGR) && defined(DMA_CBR1_BNDT) && defined(DMA_SINC_INCREMENTED) && defined(DMA_DINC_INCREMENTED)
+#define I2C_GPDMA                       1
+#endif
+
 // *****************************************************************************
 
 #ifdef  DRIVER_CONFIG_VALID     // Driver code is available only if configuration is valid
@@ -465,8 +470,8 @@ typedef struct {
   volatile uint8_t              xfer_abort;             // Transfer abort done: 0 - abort not done might be in progress, not 0 - abort done
            uint8_t              reserved;               // Reserved (for padding)
            uint32_t             xfer_size;              // Requested transfer size (in bytes)
-  const uint8_t * volatile      irq_start;              // Initial buffer for the active Master IRQ transfer
-  volatile int32_t              irq_count;              // Final count, -1 while using the normal HAL counter
+  const uint8_t * volatile      master_start;           // Initial buffer for Master progress tracking
+  volatile int32_t              final_count;            // Saved count after an error or abort, -1 otherwise
            uint16_t             master_address;         // Target address in the format passed to the HAL
 #ifdef I2C_VARIANT_TIMINGR
   volatile uint8_t              address_nack;           // NACK while the first byte was still in the transmit register
@@ -973,6 +978,34 @@ static int32_t I2Cn_PowerControl (const RO_Info_t * const ptr_ro_info, ARM_POWER
   return ARM_DRIVER_OK;
 }
 
+// Track IRQ transfers and normal byte-wide DMA transfers with a linear buffer.
+// Other DMA configurations retain the HAL counter path.
+static const uint8_t *I2C_MasterBuffer (const DMA_HandleTypeDef *hdma, const uint8_t *data) {
+  if (hdma == NULL) {
+    return data;
+  }
+#ifdef I2C_GPDMA
+  if ((hdma->Mode == DMA_NORMAL) &&
+      (hdma->Init.SrcDataWidth == DMA_SRC_DATAWIDTH_BYTE) &&
+      (hdma->Init.DestDataWidth == DMA_DEST_DATAWIDTH_BYTE) &&
+      (((hdma->Init.Direction == DMA_MEMORY_TO_PERIPH) && (hdma->Init.SrcInc == DMA_SINC_INCREMENTED)) ||
+       ((hdma->Init.Direction == DMA_PERIPH_TO_MEMORY) && (hdma->Init.DestInc == DMA_DINC_INCREMENTED)))) {
+    return data;
+  }
+#endif
+  return NULL;
+}
+
+#ifdef I2C_GPDMA
+// The DMA counter covers only the current block. The memory address advances
+// across block reloads and remains available when the HAL clears XferCount.
+static uintptr_t I2C_DmaProgress (const DMA_HandleTypeDef *hdma, const uint8_t *start) {
+  uintptr_t next = (hdma->Init.Direction == DMA_PERIPH_TO_MEMORY) ? hdma->Instance->CDAR : hdma->Instance->CSAR;
+
+  return next - (uintptr_t)start;
+}
+#endif
+
 #ifdef I2C_VARIANT_TIMINGR
 // Some HAL implementations preload the first byte before START. At an address
 // NACK that byte is still in the transmit register. Capture TXE before the HAL
@@ -1036,8 +1069,8 @@ static int32_t I2Cn_MasterTransmit (const RO_Info_t * const ptr_ro_info, uint32_
 
   ptr_ro_info->ptr_rw_info->xfer_size            = num;
   ptr_ro_info->ptr_rw_info->master_address       = saddr;
-  ptr_ro_info->ptr_rw_info->irq_count            = -1;
-  ptr_ro_info->ptr_rw_info->irq_start            = (ptr_ro_info->ptr_hi2c->hdmatx == NULL) ? data : NULL;
+  ptr_ro_info->ptr_rw_info->final_count          = -1;
+  ptr_ro_info->ptr_rw_info->master_start         = I2C_MasterBuffer(ptr_ro_info->ptr_hi2c->hdmatx, data);
 
   if (xfer_pending == true) {           // If transfer should not generate STOP at the end
     if (ptr_ro_info->ptr_rw_info->xfer_no_stop == 0U) {
@@ -1058,6 +1091,10 @@ static int32_t I2Cn_MasterTransmit (const RO_Info_t * const ptr_ro_info, uint32_
     }
   }
 
+#ifdef I2C_VARIANT_TIMINGR
+  ptr_ro_info->ptr_rw_info->address_nack = 0U;
+#endif
+
   // Start the transmit
   if (ptr_ro_info->ptr_hi2c->hdmatx != NULL) {  // If DMA is used for Tx
     tx_status = HAL_I2C_Master_Seq_Transmit_DMA(ptr_ro_info->ptr_hi2c, saddr, (uint8_t *)(uint32_t)data, (uint16_t)num, opt);
@@ -1069,7 +1106,6 @@ static int32_t I2Cn_MasterTransmit (const RO_Info_t * const ptr_ro_info, uint32_
 
     // The first event must see the handler selected for this transfer.
     __disable_irq();
-    rw->address_nack = 0U;
     tx_status = HAL_I2C_Master_Seq_Transmit_IT(hi2c, saddr, (uint8_t *)(uint32_t)data, (uint16_t)num, opt);
     if ((tx_status == HAL_OK) && (hi2c->pBuffPtr == &data[1]) && (hi2c->XferISR != NULL)) {
       rw->tx_isr    = hi2c->XferISR;
@@ -1082,7 +1118,7 @@ static int32_t I2Cn_MasterTransmit (const RO_Info_t * const ptr_ro_info, uint32_
   }
 
   if (tx_status != HAL_OK) {
-    ptr_ro_info->ptr_rw_info->irq_start = NULL;
+    ptr_ro_info->ptr_rw_info->master_start = NULL;
   }
 
   // Convert HAL status code to CMSIS-Driver status code
@@ -1149,8 +1185,8 @@ static int32_t I2Cn_MasterReceive (const RO_Info_t * const ptr_ro_info, uint32_t
 
   ptr_ro_info->ptr_rw_info->xfer_size            = num;
   ptr_ro_info->ptr_rw_info->master_address       = saddr;
-  ptr_ro_info->ptr_rw_info->irq_count            = -1;
-  ptr_ro_info->ptr_rw_info->irq_start            = (ptr_ro_info->ptr_hi2c->hdmarx == NULL) ? data : NULL;
+  ptr_ro_info->ptr_rw_info->final_count          = -1;
+  ptr_ro_info->ptr_rw_info->master_start         = I2C_MasterBuffer(ptr_ro_info->ptr_hi2c->hdmarx, data);
 
   if (xfer_pending == true) {           // If transfer should not generate STOP at the end
     if (ptr_ro_info->ptr_rw_info->xfer_no_stop == 0U) {
@@ -1179,7 +1215,7 @@ static int32_t I2Cn_MasterReceive (const RO_Info_t * const ptr_ro_info, uint32_t
   }
 
   if (rx_status != HAL_OK) {
-    ptr_ro_info->ptr_rw_info->irq_start = NULL;
+    ptr_ro_info->ptr_rw_info->master_start = NULL;
   }
 
   // Convert HAL status code to CMSIS-Driver status code
@@ -1236,8 +1272,8 @@ static int32_t I2Cn_SlaveTransmit (const RO_Info_t * const ptr_ro_info, const ui
   ptr_ro_info->ptr_rw_info->i2c_general_call    = 0U;
 
   ptr_ro_info->ptr_rw_info->xfer_size           = 0U;
-  ptr_ro_info->ptr_rw_info->irq_count           = -1;
-  ptr_ro_info->ptr_rw_info->irq_start           = NULL;
+  ptr_ro_info->ptr_rw_info->final_count         = -1;
+  ptr_ro_info->ptr_rw_info->master_start        = NULL;
 
   // Just register transmit parameters, actual operation will be started from HAL_I2C_AddrCallback
   ptr_ro_info->ptr_rw_info->slave_xfer_tx_data  = data;
@@ -1273,8 +1309,8 @@ static int32_t I2Cn_SlaveReceive (const RO_Info_t * const ptr_ro_info, uint8_t *
   ptr_ro_info->ptr_rw_info->i2c_general_call    = 0U;
 
   ptr_ro_info->ptr_rw_info->xfer_size           = 0U;
-  ptr_ro_info->ptr_rw_info->irq_count           = -1;
-  ptr_ro_info->ptr_rw_info->irq_start           = NULL;
+  ptr_ro_info->ptr_rw_info->final_count         = -1;
+  ptr_ro_info->ptr_rw_info->master_start        = NULL;
 
   // Just register receive parameters, actual operation will be started from HAL_I2C_AddrCallback
   ptr_ro_info->ptr_rw_info->slave_xfer_rx_data  = data;
@@ -1293,6 +1329,13 @@ static int32_t I2Cn_GetDataCount (const RO_Info_t * const ptr_ro_info) {
   int32_t cnt;
   int32_t cnt_xferred;
   uint8_t cnt_xferred_valid;
+#ifdef I2C_VARIANT_TIMINGR
+  const uint8_t *start = ptr_ro_info->ptr_rw_info->master_start;
+#endif
+#ifdef I2C_GPDMA
+  const DMA_HandleTypeDef *hdma = (ptr_ro_info->ptr_rw_info->i2c_direction != 0U) ?
+                                  ptr_ro_info->ptr_hi2c->hdmarx : ptr_ro_info->ptr_hi2c->hdmatx;
+#endif
 
   if (ptr_ro_info->ptr_rw_info->drv_status.powered == 0U) {
     return 0;
@@ -1300,10 +1343,15 @@ static int32_t I2Cn_GetDataCount (const RO_Info_t * const ptr_ro_info) {
 
   if (HAL_I2C_GetState(ptr_ro_info->ptr_hi2c) == HAL_I2C_STATE_LISTEN) {
     cnt = -1;
-  } else if (ptr_ro_info->ptr_rw_info->irq_count >= 0) {
-    cnt = ptr_ro_info->ptr_rw_info->irq_count;
+  } else if (ptr_ro_info->ptr_rw_info->final_count >= 0) {
+    cnt = ptr_ro_info->ptr_rw_info->final_count;
+#ifdef I2C_GPDMA
+  } else if ((start != NULL) && (hdma != NULL)) {
+    uintptr_t progress = I2C_DmaProgress(hdma, start);
+    cnt = (progress <= ptr_ro_info->ptr_rw_info->xfer_size) ? (int32_t)progress : -1;
+#endif
 #ifdef I2C_VARIANT_TIMINGR
-  } else if ((ptr_ro_info->ptr_rw_info->irq_start != NULL) &&
+  } else if ((start != NULL) &&
              (ptr_ro_info->ptr_rw_info->i2c_direction == 0U) &&
              ((ptr_ro_info->ptr_hi2c->XferISR == I2C_FirstTxIRQ) ||
               (ptr_ro_info->ptr_rw_info->address_nack != 0U))) {
@@ -1695,7 +1743,7 @@ void HAL_I2C_MasterTxCpltCallback (I2C_HandleTypeDef *hi2c) {
   if (ptr_ro_info->ptr_rw_info == NULL) {
     return;
   }
-  ptr_ro_info->ptr_rw_info->irq_start = NULL;
+  ptr_ro_info->ptr_rw_info->master_start = NULL;
   if (ptr_ro_info->ptr_rw_info->cb_event == NULL) {
     return;
   }
@@ -1720,7 +1768,7 @@ void HAL_I2C_MasterRxCpltCallback (I2C_HandleTypeDef *hi2c) {
   if (ptr_ro_info->ptr_rw_info == NULL) {
     return;
   }
-  ptr_ro_info->ptr_rw_info->irq_start = NULL;
+  ptr_ro_info->ptr_rw_info->master_start = NULL;
   if (ptr_ro_info->ptr_rw_info->cb_event == NULL) {
     return;
   }
@@ -1896,14 +1944,24 @@ static bool I2C_AddressNack (const RW_Info_t *rw, uint32_t progress) {
   return (progress == 0U);
 }
 
-// The HAL can clear XferCount before calling the driver. Its buffer pointer
-// still accounts for every byte copied, including a final receive byte
-// handled during abort. DMA transfers use their existing counters.
-static uint32_t I2C_EndMasterIRQ (RW_Info_t *rw, const I2C_HandleTypeDef *hi2c, uint32_t error) {
-  uintptr_t progress = (uintptr_t)hi2c->pBuffPtr - (uintptr_t)rw->irq_start;
-  uint32_t  event    = 0U;
+// Save progress before notifying the caller. The HAL can clear XferCount
+// during error handling, even when only part of the buffer was transferred.
+static uint32_t I2C_EndMaster (RW_Info_t *rw, const I2C_HandleTypeDef *hi2c, uint32_t error) {
+  uintptr_t progress;
+  uint32_t  event = 0U;
+#ifdef I2C_GPDMA
+  const DMA_HandleTypeDef *hdma = (rw->i2c_direction != 0U) ? hi2c->hdmarx : hi2c->hdmatx;
 
-  rw->irq_start    = NULL;
+  if (hdma != NULL) {
+    // The first DMA request follows the address ACK.
+    progress = I2C_DmaProgress(hdma, rw->master_start);
+  } else
+#endif
+  {
+    progress = (uintptr_t)hi2c->pBuffPtr - (uintptr_t)rw->master_start;
+  }
+
+  rw->master_start = NULL;
   rw->xfer_no_stop = 0U;
   if (progress <= rw->xfer_size) {
     if ((error & HAL_I2C_ERROR_AF) != 0U) {
@@ -1915,7 +1973,7 @@ static uint32_t I2C_EndMasterIRQ (RW_Info_t *rw, const I2C_HandleTypeDef *hi2c, 
         progress--;
       }
     }
-    rw->irq_count = (int32_t)progress;
+    rw->final_count = (int32_t)progress;
   }
   return event;
 }
@@ -1955,8 +2013,8 @@ void HAL_I2C_ErrorCallback (I2C_HandleTypeDef *hi2c) {
     ptr_ro_info->ptr_rw_info->i2c_arbitration_lost = 1U;
   }
 
-  if (ptr_ro_info->ptr_rw_info->irq_start != NULL) {
-    event |= I2C_EndMasterIRQ(ptr_ro_info->ptr_rw_info, hi2c, error);
+  if (ptr_ro_info->ptr_rw_info->master_start != NULL) {
+    event |= I2C_EndMaster(ptr_ro_info->ptr_rw_info, hi2c, error);
   } else if ((error & HAL_I2C_ERROR_AF) != 0U) {
     // Acknowledge not received
     if ((ptr_ro_info->ptr_hi2c->XferCount == 0U) && (ptr_ro_info->ptr_hi2c->XferSize > 0U)) {
@@ -1988,8 +2046,8 @@ void HAL_I2C_AbortCpltCallback (I2C_HandleTypeDef *hi2c) {
     return;
   }
 
-  if (ptr_ro_info->ptr_rw_info->irq_start != NULL) {
-    (void)I2C_EndMasterIRQ(ptr_ro_info->ptr_rw_info, hi2c, HAL_I2C_ERROR_NONE);
+  if (ptr_ro_info->ptr_rw_info->master_start != NULL) {
+    (void)I2C_EndMaster(ptr_ro_info->ptr_rw_info, hi2c, HAL_I2C_ERROR_NONE);
   }
   ptr_ro_info->ptr_rw_info->xfer_abort = 1U;
 }
